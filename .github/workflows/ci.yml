@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  compose-tools:
+    name: liteflow-compose tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # graphviz ships both the python module and the dot binary it drives.
+      # Without it draw-graphviz cannot even print --help, so its tests would
+      # not run at all rather than fail visibly.
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-yaml python3-jsonschema graphviz python3-graphviz
+      - name: Run tests
+        run: python3 tools/liteflow-compose/tests/run_tests.py
+
+  unit-tests:
+    name: build and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 3rd/c-ares, 3rd/libev and 3rd/json-parser are submodules; without
+          # them cmake fails on the first add_subdirectory.
+          submodules: recursive
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential
+      # The build directory has to sit inside the checkout: the rule that writes
+      # git-rev.c runs git with the build directory as its working directory, and
+      # git exits 128 there if that is outside the repository.
+      - name: Configure
+        run: cmake -S . -B build
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      # litedt_test is deliberately not run: it is a manual sender/receiver tool
+      # that prints its usage and exits non-zero without arguments, so running it
+      # unattended would only produce a false red. Building it still guards
+      # against compile and link regressions.
+      - name: Run unit tests
+        run: |
+          set -e
+          for t in treemap_test timerlist_test hashqueue_test rbuffer_test; do
+            bin=$(find build -name "$t" -type f -perm -u+x | head -1)
+            echo "== $t"
+            (cd "$(dirname "$bin")" && "./$t")
+          done
+
+  lint:
+    name: python syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile every tool
+        run: |
+          set -e
+          for f in tools/liteflow-compose/*.py tools/liteflow-compose/tests/*.py; do
+            python3 -m py_compile "$f"
+          done

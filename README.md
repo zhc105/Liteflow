@@ -5,12 +5,12 @@ UDP tunnel & TCP/UDP Port forwarding
 
 ### Introduction
 
-Liteflow implements a simple and reliable UDP transport protocol (LiteDT), and based on this protocol, develops a TCP/UDP port forwarding tool. Both the client and the server use the same binary, with the only difference being the configuration file.
+Liteflow implements a simple and reliable UDP transport protocol (LiteDT) and has developed a TCP/UDP port forwarding tool based on this protocol. Both the client and the server use the same binary, with the only difference being the configuration file.
 
 You can use this tool to:
 
 1. Accelerate TCP transmission speed in high-latency and high-packet-loss environments, or ensure UDP packets are delivered reliably and in order.
-2. Map internal network ports to public servers through reverse connections, enabling internal ports to be actively accessed across NAT.
+2. Map internal network ports to public servers through reverse connections, enabling direct access to internal ports across NAT.
 
 ### Build and Usage Guide
 ```
@@ -38,12 +38,12 @@ cd <install_folder>
 ./bin/liteflow --version
 
 # Deploy configuration file
-# Example configs are in the etc folder, copy to etc/liteflow.conf and modify accordingly
+# Example configs are in the etc folder, copy them to etc/liteflow.conf and modify accordingly
 
 # Test whether the configuration file is valid
 ./bin/liteflow -t -c ./liteflow.conf
 
-# Run; it reads the config file named {binary_name}.conf in the current directory by default. For example, if the binary is liteflow, config file should be liteflow.conf
+# Run; it reads the config file named {binary_name}.conf in the current directory by default. For example, if the binary is liteflow, the config file should be liteflow.conf
 ./bin/liteflow
 
 # Or specify config file path
@@ -60,7 +60,7 @@ A set of control scripts is provided to make integration with crontab or systemd
 cd <install_folder>
 ./scripts/liteflow.sh start --local
 
-# Check if process is alive, restart if not
+# Check if the process is alive; restart if not
 ./scripts/liteflow.sh revive --local
 
 # Force reload configuration
@@ -181,6 +181,11 @@ Client (192.168.1.100) config example:
 }
 ```
 
+#### `node_id` in `entrance_rule`
+⚠️ Note: If `entrance_rule` does not specify a node_id, the current node will arbitrarily select one of the connected peers to send the data to — even if that peer does not support the specified `tunnel_id`. This happens because peers do not exchange their supported `tunnel_id` lists during the connection process, so neither side is aware of the other's `tunnel_id` capabilities.
+
+**Liteflow is designed so that each process supports only a single-purpose tunnel. If multiple tunnels are needed, it is recommended to run separate Liteflow processes, each with its own configuration file.**
+
 ### Building Windows Version via Cygwin
 Liteflow supports building a Windows version using Cygwin.
 
@@ -193,5 +198,24 @@ Cygwin must have the following packages installed:
 * cmake
 * autoconf
 * libtool
+* libargp-devel
 
-Other build steps are the same. After building, copy `cygwin1.dll` and the generated `liteflow.exe` to the target Windows machine. Prepare the appropriate configuration file and directly run `liteflow.exe`.
+The remaining compilation steps follow the standard procedure. After compilation, copy the following files to the Windows machine where you want to run Liteflow. Prepare the corresponding configuration files, then run liteflow.exe directly.
+* cygwin1.dll
+* cygargp-0.dll
+* liteflow.exe
+
+⚠️ Note: The default DNS server configuration on Cygwin appears to be problematic. Please specify a working DNS server in the `service` section of the configuration file, for example: `"dns_server": "8.8.8.8",`.
+
+#### How to Run liteflow in the Background at Startup
+Since liteflow is a command-line program, it’s recommended to use cmder to automatically launch it when Windows starts and minimize it to the system tray.
+1. Download cmder. In `Settings...` → `General` → `Task bar`, check the option `Auto minimize to TSA`.
+2. Create a shortcut to Cmder.exe. Right-click the shortcut, and in the `Target` field, add the following suffix:
+    ```bash
+    /TASK "liteflow" /x -MinTSA
+    ```
+    The final result should look something like:
+    ```bash
+    "C:\tools\cmder\Cmder.exe" /TASK "liteflow" /x -MinTSA
+    ```
+3. In File Explorer, type `shell:startup` and press Enter to open the Startup folder. Move the shortcut into this folder to enable auto-start.

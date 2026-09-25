@@ -8,7 +8,14 @@ gen/
 build/
 .depend
 !.gitignore
+# .* above hides .github as a whole, and git will not look inside an excluded
+# directory, so the exception has to name the directory rather than the workflow.
+!.github/
 Makefile
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
+
+# Python bytecode cache
+__pycache__/
+*.pyc

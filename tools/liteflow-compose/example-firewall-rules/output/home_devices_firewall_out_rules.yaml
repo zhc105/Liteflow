@@ -1,0 +1,15 @@
+outbound/to_entrances/server.node1_to_node2.tunnels:
+  destination_endpoints:
+  - node1.example.com:2010
+  protocols:
+  - udp
+outbound/to_entrances/server.node2_to_node1.tunnels:
+  destination_endpoints:
+  - 88.88.88.88:3010
+  protocols:
+  - tcp
+outbound/to_entrances/server.node3_to_others.non-explicit.tunnels:
+  destination_endpoints:
+  - 192.168.1.3:4010
+  protocols:
+  - tcp
