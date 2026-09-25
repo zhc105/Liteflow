@@ -1,3 +1,27 @@
+# Copyright (c) 2026, Xnerv Wang <xnervwang@gmail.com>
+# All rights reserved.
+# 
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+# 
+# 1. Redistributions of source code must retain the above copyright notice,
+#    this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+# 
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+# ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+# LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+# CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+# SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+# CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+# ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+# POSSIBILITY OF SUCH DAMAGE.
+
 #!/usr/bin/env python3
 """Read the liteflow topology .drawio and turn it into the three YAML mappings.
 
@@ -46,6 +70,8 @@ TOPLEVEL_LIST = ("nic_ips", "outbound_ips")
 ROW_KEYS = set(SERVICE_INT + SERVICE_STR + TRANSPORT_INT + TRANSPORT_STR
                + TOPLEVEL_STR + TOPLEVEL_LIST)
 ROLES = ("entrance", "forward")
+# First cell of the row that labels the columns of the entrance/forward block.
+HEADER_KEY = "role"
 
 
 class Report:
@@ -345,6 +371,9 @@ def build(d, pairs):
                 entry = {"node": name}
                 entry["listen_endpoint" if key == "entrance"
                       else "destination_endpoint"] = endpoint
+                # The fourth cell is this entry's explicit setting. Blank means
+                # "use the default conf-compose derives from the topology", so the
+                # key is left out of the yaml rather than written with the default.
                 explicit = v[3] if len(v) > 3 else ""
                 if explicit:
                     if explicit.lower() not in ("true", "false"):
@@ -356,8 +385,8 @@ def build(d, pairs):
                                   else "forwards"].append(entry)
                 continue
 
-            if not key:
-                continue
+            if not key or key == HEADER_KEY:
+                continue                      # blank row, or the column header
             if key not in ROW_KEYS:
                 rep.error(where, f"unknown row key {key!r}; allowed: "
                                  + ", ".join(sorted(ROW_KEYS)))
