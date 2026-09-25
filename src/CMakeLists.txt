@@ -49,15 +49,21 @@ add_dependencies(liteflow c-ares)
 add_dependencies(liteflow common)
 target_include_directories(liteflow PRIVATE ${jsonparser_INCLUDES} ${libcares_INCLUDES} ${libev_INCLUDES} ${libcommon_INCLUDES})
 
-# Detect if building on Cygwin
-if(CYGWIN)
-    message(STATUS "Detected Cygwin: linking with extra libraries")
-    set(CYGWIN_EXTRA_LIB argp)
+# argp lives in a separate library on some platforms and inside libc on others:
+# musl needs argp-standalone, Cygwin has its own libargp, and glibc provides argp
+# itself and ships no such library at all. Ask the linker instead of guessing from
+# the platform name, because -largp is a hard error wherever the library is absent.
+include(CheckLibraryExists)
+check_library_exists(argp argp_parse "" HAVE_LIBARGP)
+if(HAVE_LIBARGP)
+    message(STATUS "Found a separate libargp: linking it")
+    set(ARGP_LIB argp)
 else()
-    set(CYGWIN_EXTRA_LIB "")
+    message(STATUS "No separate libargp: argp comes from libc")
+    set(ARGP_LIB "")
 endif()
 
-target_link_libraries(liteflow c-ares ev ${CYGWIN_EXTRA_LIB} common m argp)
+target_link_libraries(liteflow c-ares ev common m ${ARGP_LIB})
 
 add_executable(litedt_test
     litedt_test.c
@@ -71,7 +77,7 @@ add_executable(litedt_test
 
 add_dependencies(litedt_test common)
 target_include_directories(litedt_test PRIVATE ${jsonparser_INCLUDES} ${libcommon_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(litedt_test ${CYGWIN_EXTRA_LIB} common m argp)
+target_link_libraries(litedt_test common m ${ARGP_LIB})
 
 install(TARGETS liteflow
         RUNTIME DESTINATION bin)
