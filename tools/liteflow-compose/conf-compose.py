@@ -1,4 +1,4 @@
-# Copyright (c) 2025, Xnerv Wang <xnervwang@gmail.com>
+# Copyright (c) 2025-2026, Xnerv Wang <xnervwang@gmail.com>
 # All rights reserved.
 # 
 # Redistribution and use in source and binary forms, with or without
@@ -45,13 +45,39 @@ import os
 import subprocess
 import argparse
 
+def split_endpoint(endpoint):
+    """Split an endpoint string into (host, port).
+
+    Handles IPv4 `1.2.3.4:80` and bracketed IPv6 `[::1]:80`, both of which the
+    schemas accept. Returns the port as an int.
+    """
+    if endpoint is None:
+        raise ValueError("endpoint is missing")
+    text = str(endpoint).strip()
+    if text.startswith("["):
+        host, sep, port = text.rpartition("]:")
+        if not sep:
+            raise ValueError(f"malformed IPv6 endpoint '{endpoint}'")
+        return host[1:], int(port)
+    host, sep, port = text.rpartition(":")
+    if not sep:
+        raise ValueError(f"malformed endpoint '{endpoint}' (expected host:port)")
+    return host, int(port)
+
 # Load YAML file
 def load_yaml(file_path):
-    """Load a YAML file."""
+    """Load a YAML file and return its top-level mapping."""
     try:
         with open(file_path, "r") as yaml_file:
-            return yaml.safe_load(yaml_file)
-        print(f"✅ [{yaml_filename}] YAML basic schema validation successful!")
+            data = yaml.safe_load(yaml_file)
+        if data is None:
+            print(f"❌ Error: '{file_path}' is empty.", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(data, dict):
+            print(f"❌ Error: '{file_path}' must contain a mapping at the top level.",
+                  file=sys.stderr)
+            sys.exit(1)
+        return data
     except FileNotFoundError:
         print(f"❌ Error: The file '{file_path}' was not found.", file=sys.stderr)
     except PermissionError:
@@ -86,17 +112,30 @@ def generate_node_configs(node_file, tunnel_file, output_dir):
         # Split listen_endpoint into address and port
         service_config = node_config.get("service", {}).copy()
         if "listen_endpoint" in service_config:
-            listen_addr, listen_port = service_config["listen_endpoint"].split(":")
+            listen_addr, listen_port = split_endpoint(service_config["listen_endpoint"])
             service_config["listen_addr"] = listen_addr
-            service_config["listen_port"] = int(listen_port)
+            service_config["listen_port"] = listen_port
             del service_config["listen_endpoint"]
-        
-        # Convert connect_peers node names to domain:port format
+
+        # Convert connect_peers node names to domain:port format. A peer must be
+        # a listener, otherwise there is no port to dial.
         if "connect_peers" in service_config:
-            service_config["connect_peers"] = [
-                f"{nodes_data[peer].get('domain', peer)}:{int(nodes_data[peer]['service'].get('listen_endpoint').split(":")[1])}"
-                for peer in service_config["connect_peers"]
-            ]
+            resolved_peers = []
+            for peer in service_config["connect_peers"]:
+                if peer not in nodes_data:
+                    print(f"❌ Error: '{node_name}'.connect_peers references unknown "
+                          f"node '{peer}'.", file=sys.stderr)
+                    sys.exit(1)
+                peer_endpoint = nodes_data[peer].get("service", {}).get("listen_endpoint")
+                if not peer_endpoint:
+                    print(f"❌ Error: '{node_name}'.connect_peers references '{peer}', "
+                          f"which has no listen_endpoint and cannot be connected to.",
+                          file=sys.stderr)
+                    sys.exit(1)
+                _, peer_port = split_endpoint(peer_endpoint)
+                resolved_peers.append(
+                    f"{nodes_data[peer].get('domain', peer)}:{peer_port}")
+            service_config["connect_peers"] = resolved_peers
             if not service_config["connect_peers"]:
                 del service_config["connect_peers"]
         
@@ -108,74 +147,71 @@ def generate_node_configs(node_file, tunnel_file, output_dir):
             "forward_rules": []
         }
         
-        # Process entrance rules (acting as tunnel entry points)
-        # By default, entrance rule uses explicit:true.
+        # Process entrance and forward rules for this node.
+        #
+        # `explicit` decides whether the generated rule pins the peer's node_id.
+        # A rule with node_id targets exactly one remote node; a rule without it
+        # lets liteflow pick any connected peer, which is what makes a tunnel
+        # fault-tolerant. The default therefore follows the topology: pin when
+        # there is only one node on the other side, leave unpinned when there are
+        # several (otherwise the extra peers could never be used).
         for tunnel_name, tunnel in tunnels_data.items():
-            has_multiple_entrances = len(tunnel.get("entrances", [])) > 1
-            has_multiple_forwards = len(tunnel.get("forwards", [])) > 1
-            
-            for entrance in tunnel.get("entrances", []):
+            entrances = tunnel.get("entrances", [])
+            forwards = tunnel.get("forwards", [])
+            has_multiple_entrances = len(entrances) > 1
+            has_multiple_forwards = len(forwards) > 1
+            entrance_explicit_default = not has_multiple_forwards
+            forward_explicit_default = not has_multiple_entrances
+
+            for entrance in entrances:
                 if node_name_to_id[entrance["node"]] == node_id:
-                    for forward in tunnel.get("forwards", []):
-                        if "tcp_tunnel_id" in tunnel:
+                    listen_addr, listen_port = split_endpoint(entrance["listen_endpoint"])
+                    pin_entrance = entrance.get("explicit", entrance_explicit_default)
+                    for forward in forwards:
+                        for id_key, protocol in (("tcp_tunnel_id", "tcp"),
+                                                 ("udp_tunnel_id", "udp")):
+                            if id_key not in tunnel:
+                                continue
                             entrance_rule = {
-                                "tunnel_id": tunnel["tcp_tunnel_id"],
-                                "listen_addr": entrance["listen_endpoint"].split(":")[0],
-                                "listen_port": int(entrance["listen_endpoint"].split(":")[1]),
-                                "protocol": "tcp"
+                                "tunnel_id": tunnel[id_key],
+                                "listen_addr": listen_addr,
+                                "listen_port": listen_port,
+                                "protocol": protocol
                             }
-                            if entrance.get("explicit", True):
+                            if pin_entrance:
                                 entrance_rule["node_id"] = node_name_to_id[forward["node"]]
                             config["entrance_rules"].append(entrance_rule)
-                        if "udp_tunnel_id" in tunnel:
-                            entrance_rule = {
-                                "tunnel_id": tunnel["udp_tunnel_id"],
-                                "listen_addr": entrance["listen_endpoint"].split(":")[0],
-                                "listen_port": int(entrance["listen_endpoint"].split(":")[1]),
-                                "protocol": "udp"
-                            }
-                            if entrance.get("explicit", True):
-                                entrance_rule["node_id"] = node_name_to_id[forward["node"]]
-                            config["entrance_rules"].append(entrance_rule)
-                        # If there are multiple forwards, this is a fault-tolerant
-                        # entrance. No need to create a separate tunnel for each
-                        # forward.
-                        if has_multiple_forwards:
+                        # A fault-tolerant entrance emits one unpinned rule that
+                        # covers every forward, so stop after the first one.
+                        if not pin_entrance:
                             break
-                            
-            config["entrance_rules"] = sorted(config["entrance_rules"], key=lambda x: x["tunnel_id"])
-            
-            # By default, forward rule uses explicit:false.
-            for forward in tunnel.get("forwards", []):
+
+            for forward in forwards:
                 if node_name_to_id[forward["node"]] == node_id:
-                    for entrance in tunnel.get("entrances", []):
-                        if "tcp_tunnel_id" in tunnel:
+                    dest_addr, dest_port = split_endpoint(forward["destination_endpoint"])
+                    pin_forward = forward.get("explicit", forward_explicit_default)
+                    for entrance in entrances:
+                        for id_key, protocol in (("tcp_tunnel_id", "tcp"),
+                                                 ("udp_tunnel_id", "udp")):
+                            if id_key not in tunnel:
+                                continue
                             forward_rule = {
-                                "tunnel_id": tunnel["tcp_tunnel_id"],
-                                "destination_addr": forward["destination_endpoint"].split(":")[0],
-                                "destination_port": int(forward["destination_endpoint"].split(":")[1]),
-                                "protocol": "tcp"
+                                "tunnel_id": tunnel[id_key],
+                                "destination_addr": dest_addr,
+                                "destination_port": dest_port,
+                                "protocol": protocol
                             }
-                            if forward.get("explicit", False):
+                            if pin_forward:
                                 forward_rule["node_id"] = node_name_to_id[entrance["node"]]
                             config["forward_rules"].append(forward_rule)
-                        if "udp_tunnel_id" in tunnel:
-                            forward_rule = {
-                                "tunnel_id": tunnel["udp_tunnel_id"],
-                                "destination_addr": forward["destination_endpoint"].split(":")[0],
-                                "destination_port": int(forward["destination_endpoint"].split(":")[1]),
-                                "protocol": "udp"
-                            }
-                            if forward.get("explicit", False):
-                                forward_rule["node_id"] = node_name_to_id[entrance["node"]]
-                            config["forward_rules"].append(forward_rule)
-                        # If there are multiple entrances, this is a fault-tolerant
-                        # forward. No need to create a separate tunnel for each
-                        # entrance.
-                        if has_multiple_entrances:
+                        # A fault-tolerant forward accepts any entrance, so a
+                        # single unpinned rule is enough.
+                        if not pin_forward:
                             break
-            config["forward_rules"] = sorted(config["forward_rules"], key=lambda x: x["tunnel_id"])
-        
+
+        config["entrance_rules"].sort(key=lambda rule: (rule["tunnel_id"], rule["protocol"]))
+        config["forward_rules"].sort(key=lambda rule: (rule["tunnel_id"], rule["protocol"]))
+
         os.makedirs(output_dir, exist_ok=True)
         output_path = os.path.join(output_dir, f"{node_name}.conf")
         with open(output_path, "w", encoding="utf-8") as json_file:
@@ -200,7 +236,10 @@ if __name__ == "__main__":
 
     validate_script = os.path.join(current_dir, "validate-yamls.py")
     validate_args = ["--nodes_yaml_file", args.nodes_yaml_file, "--tunnels_yaml_file", args.tunnels_yaml_file]
-    result = subprocess.run(["python", validate_script] + validate_args, stdout=sys.stdout, stderr=sys.stderr)
+    # sys.executable keeps the validator on the same interpreter as this script;
+    # a bare "python" may be Python 2 or absent entirely.
+    result = subprocess.run([sys.executable, validate_script] + validate_args,
+                            stdout=sys.stdout, stderr=sys.stderr)
     exit_code = result.returncode
     if exit_code != 0:
         sys.exit(exit_code)

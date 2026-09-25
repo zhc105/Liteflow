@@ -1,4 +1,4 @@
-# Copyright (c) 2025, Xnerv Wang <xnervwang@gmail.com>
+# Copyright (c) 2025-2026, Xnerv Wang <xnervwang@gmail.com>
 # All rights reserved.
 # 
 # Redistribution and use in source and binary forms, with or without
@@ -32,12 +32,47 @@ import argparse
 from jsonschema import validate
 
 # Load YAML file
+def split_endpoint(endpoint):
+    """Split an endpoint string into (host, port).
+
+    Handles IPv4 `1.2.3.4:80` and bracketed IPv6 `[::1]:80`, both of which the
+    schemas accept. Returns the port as an int.
+    """
+    if endpoint is None:
+        raise ValueError("endpoint is missing")
+    text = str(endpoint).strip()
+    if text.startswith("["):
+        host, sep, port = text.rpartition("]:")
+        if not sep:
+            raise ValueError(f"malformed IPv6 endpoint '{endpoint}'")
+        return host[1:], int(port)
+    host, sep, port = text.rpartition(":")
+    if not sep:
+        raise ValueError(f"malformed endpoint '{endpoint}' (expected host:port)")
+    return host, int(port)
+
+def is_any(value):
+    """Whether a value is the "any" sentinel.
+
+    The schemas accept it case-insensitively (`^(?i:any)$`), so a plain
+    `== "any"` would fall through to the list branch and, because strings are
+    iterable, silently expand "ANY" into the characters A, N, Y.
+    """
+    return isinstance(value, str) and value.strip().lower() == "any"
+
 def load_yaml(file_path):
-    """Load a YAML file."""
+    """Load a YAML file and return its top-level mapping."""
     try:
         with open(file_path, "r") as yaml_file:
-            return yaml.safe_load(yaml_file)
-        print(f"✅ [{yaml_filename}] YAML basic schema validation successful!")
+            data = yaml.safe_load(yaml_file)
+        if data is None:
+            print(f"❌ Error: '{file_path}' is empty.", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(data, dict):
+            print(f"❌ Error: '{file_path}' must contain a mapping at the top level.",
+                  file=sys.stderr)
+            sys.exit(1)
+        return data
     except FileNotFoundError:
         print(f"❌ Error: The file '{file_path}' was not found.", file=sys.stderr)
     except PermissionError:
@@ -64,11 +99,14 @@ def generate_firewall_rules(nodes_data, tunnels_data, clients_data):
         "nic_ips": config.get("nic_ips", "any")
     } for node, config in nodes_data.items()}
 
-    clients_info = {group: ips if ips != "any" else "any" for group, ips in clients_data.items()}
+    # Normalize the "any" sentinel so downstream comparisons are exact.
+    clients_info = {group: ("any" if is_any(ips) else ips)
+                    for group, ips in clients_data.items()}
 
     for node_name, node_config in nodes_info.items():
-        listen_port = node_config["listen_endpoint"].split(":")[-1] if node_config["listen_endpoint"] else None
-        
+        listen_port = (split_endpoint(node_config["listen_endpoint"])[1]
+                       if node_config["listen_endpoint"] else None)
+
         # outbound/to_peers
         if node_config["connect_peers"]:
             firewall_rules.setdefault(node_name, {}).setdefault("outbound/to_peers", {
@@ -76,19 +114,28 @@ def generate_firewall_rules(nodes_data, tunnels_data, clients_data):
                 "protocols": ["udp"]
             })
             for peer in node_config["connect_peers"]:
-                if peer in nodes_info:
-                    peer_listen_port = nodes_info[peer]["listen_endpoint"].split(":")[-1]
-                    firewall_rules[node_name]["outbound/to_peers"]["destination_endpoints"].append(
-                        f"{nodes_info[peer]['domain']}:{peer_listen_port}"
-                    )
+                if peer not in nodes_info:
+                    print(f"❌ Error: '{node_name}'.connect_peers references unknown "
+                          f"node '{peer}'.", file=sys.stderr)
+                    sys.exit(1)
+                if not nodes_info[peer]["listen_endpoint"]:
+                    print(f"❌ Error: '{node_name}'.connect_peers references '{peer}', "
+                          f"which has no listen_endpoint and cannot be connected to.",
+                          file=sys.stderr)
+                    sys.exit(1)
+                _, peer_listen_port = split_endpoint(nodes_info[peer]["listen_endpoint"])
+                firewall_rules[node_name]["outbound/to_peers"]["destination_endpoints"].append(
+                    f"{nodes_info[peer]['domain']}:{peer_listen_port}"
+                )
         
         # inbound/from_peer
         for peer, peer_config in nodes_info.items():
             if node_name in peer_config["connect_peers"]:
                 firewall_rules.setdefault(node_name, {}).setdefault(f"inbound/from_peer/{peer}", {
                     "source_ips": peer_config["outbound_ips"],
-                    "destination_endpoints": [f"{ip}:{listen_port}" for ip in node_config["nic_ips"]]
-                        if node_config["nic_ips"] != "any" else f"any:{listen_port}",
+                    "destination_endpoints": ([f"any:{listen_port}"]
+                        if is_any(node_config["nic_ips"])
+                        else [f"{ip}:{listen_port}" for ip in node_config["nic_ips"]]),
                     "protocols": ["udp"]
                 })
     
@@ -96,15 +143,22 @@ def generate_firewall_rules(nodes_data, tunnels_data, clients_data):
         clients = tunnel_config.get("clients", "any")
         
         for entrance in tunnel_config.get("entrances", []):
-            entrance_node, listen_port = entrance["node"], entrance["listen_endpoint"].split(":")[-1]
-            destination_endpoints = [f"{ip}:{listen_port}" for ip
-                in nodes_info[entrance_node]["nic_ips"]] if nodes_info[entrance_node]["nic_ips"] != "any" else f"any:{listen_port}"
+            entrance_node = entrance["node"]
+            if entrance_node not in nodes_info:
+                print(f"❌ Error: tunnel '{tunnel_name}' has an entrance on unknown "
+                      f"node '{entrance_node}'.", file=sys.stderr)
+                sys.exit(1)
+            _, listen_port = split_endpoint(entrance["listen_endpoint"])
+            entrance_nic_ips = nodes_info[entrance_node]["nic_ips"]
+            # Always a list, so the slice copy below stays a list of endpoints.
+            destination_endpoints = ([f"any:{listen_port}"] if is_any(entrance_nic_ips)
+                                     else [f"{ip}:{listen_port}" for ip in entrance_nic_ips])
             
-            if clients == "any":
+            if is_any(clients):
                 rule_name = f"inbound/from_clients/{tunnel_name}/any"
                 firewall_rules.setdefault(entrance_node, {}).setdefault(rule_name, {
                     "source_ips": "any",
-                    "destination_endpoints": destination_endpoints,
+                    "destination_endpoints": destination_endpoints[:],
                     "protocols": (["tcp", "udp"] if tunnel_config.get("tcp_tunnel_id") and tunnel_config.get("udp_tunnel_id") else
                                   ["tcp"] if tunnel_config.get("tcp_tunnel_id") else ["udp"])
                 })
@@ -113,7 +167,8 @@ def generate_firewall_rules(nodes_data, tunnels_data, clients_data):
                     rule_name = f"inbound/from_clients/{tunnel_name}/{client_group}"
                     firewall_rules.setdefault(entrance_node, {}).setdefault(rule_name, {
                         "source_ips": clients_info.get(client_group, []),
-                        # Use deep copy to avoid YAML anchor.
+                        # Copy the list so each rule dumps its own entries
+                        # instead of a YAML alias to a shared list.
                         "destination_endpoints": destination_endpoints[:],
                         "protocols": (["tcp", "udp"] if tunnel_config.get("tcp_tunnel_id") and tunnel_config.get("udp_tunnel_id") else
                                       ["tcp"] if tunnel_config.get("tcp_tunnel_id") else ["udp"])
@@ -122,7 +177,10 @@ def generate_firewall_rules(nodes_data, tunnels_data, clients_data):
     # outbound/to_entrance
     for client_group, client_ips in clients_info.items():
         for tunnel_name, tunnel_config in tunnels_data.items():
-            if tunnel_config.get("clients") and client_group in tunnel_config["clients"]:
+            tunnel_clients = tunnel_config.get("clients")
+            # clients may be the "any" sentinel string; only a real list names
+            # groups, and `in` on a string would match single-letter substrings.
+            if isinstance(tunnel_clients, list) and client_group in tunnel_clients:
                 rule_name = f"outbound/to_entrances/{tunnel_name}"
                 firewall_rules.setdefault(client_group, {}).setdefault(rule_name, {
                     "destination_endpoints": [],
@@ -130,8 +188,14 @@ def generate_firewall_rules(nodes_data, tunnels_data, clients_data):
                                   ["tcp"] if tunnel_config.get("tcp_tunnel_id") else ["udp"])
                 })
                 for entrance in tunnel_config["entrances"]:
+                    entrance_node = entrance["node"]
+                    if entrance_node not in nodes_info:
+                        print(f"❌ Error: tunnel '{tunnel_name}' has an entrance on "
+                              f"unknown node '{entrance_node}'.", file=sys.stderr)
+                        sys.exit(1)
+                    _, entrance_port = split_endpoint(entrance["listen_endpoint"])
                     firewall_rules[client_group][rule_name]["destination_endpoints"].append(
-                        f"{nodes_info[entrance['node']]['domain']}:{entrance['listen_endpoint'].split(':')[-1]}"
+                        f"{nodes_info[entrance_node]['domain']}:{entrance_port}"
                     )
     
     return firewall_rules
@@ -156,8 +220,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     validate_script = os.path.join(current_dir, "validate-yamls.py")
-    validate_args = ["--nodes_yaml_file", args.nodes_yaml_file, "--tunnels_yaml_file", args.tunnels_yaml_file]
-    result = subprocess.run(["python", validate_script] + validate_args, stdout=sys.stdout, stderr=sys.stderr)
+    # Validate the same contract this tool consumes, clients file included.
+    validate_args = ["--nodes_yaml_file", args.nodes_yaml_file,
+                     "--tunnels_yaml_file", args.tunnels_yaml_file,
+                     "--clients_yaml_file", args.clients_yaml_file]
+    # sys.executable keeps the validator on the same interpreter as this script;
+    # a bare "python" may be Python 2 or absent entirely.
+    result = subprocess.run([sys.executable, validate_script] + validate_args,
+                            stdout=sys.stdout, stderr=sys.stderr)
     exit_code = result.returncode
     if exit_code != 0:
         sys.exit(exit_code)
@@ -168,6 +238,7 @@ if __name__ == "__main__":
 
     firewall_rules = generate_firewall_rules(nodes_data, tunnels_data, clients_data)
 
+    os.makedirs(args.output_dir, exist_ok=True)
     for node, rules in firewall_rules.items():
         output_filepath = f"{args.output_dir}/{node}_firewall_inout_rules.yaml" if node in nodes_data else f"{args.output_dir}/{node}_firewall_out_rules.yaml"
         with open(output_filepath, "w") as f:
