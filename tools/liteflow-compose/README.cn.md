@@ -62,6 +62,17 @@
 
 在liteflow-compose的设置中，这可以通过在一个规则下设置多个`entrance`或`forward`来实现，请参考example。
 
-同一个规则下，如果多于一个`forward`，则其`entrance`可以设置`explicit`为`false`（默认为`true`），生成的`entrance_rule`中就不会设置`forward`节点的`node_id`。
+`explicit`决定生成的规则里是否钉住对端的`node_id`：带`node_id`的规则只发往那一个节点，
+不带`node_id`时liteflow可以使用任意已连接的peer，这正是隧道容灾的机制。
 
-相对应的时，如果只有单个`entrance`，则其`forward`可以设置`explict`为`true`（默认为`false`)，生成的`forward_rule`中会严格指定`entrance`节点的`node_id`。
+**它的默认值由拓扑决定**，所以常见情况根本不需要写`explicit`：
+
+| 规则 | 对端节点数 | 默认值 | 生成的规则 |
+|---|---|---|---|
+| `entrance` | 单个`forward` | `true` | 钉住该forward的`node_id` |
+| `entrance` | 多个`forward` | `false` | 不带`node_id`，任一forward都可服务 |
+| `forward` | 单个`entrance` | `true` | 钉住该entrance的`node_id` |
+| `forward` | 多个`entrance` | `false` | 不带`node_id`，接受任一entrance |
+
+只有要覆盖上述默认时才显式写`explicit`：在多forward隧道的entrance上写`true`会把它钉死到
+某一个forward、放弃容灾；在单forward隧道的entrance上写`false`则让规则不钉`node_id`。

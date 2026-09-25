@@ -62,6 +62,19 @@ Similarly, `forward_rule` has similar behavior. If `node_id` is specified in `fo
 
 In liteflow-compose settings, this can be achieved by setting multiple `entrance` or `forward` under one rule, please refer to the example.
 
-Under the same rule, if there are more than one `forward`, then its `entrance` can set `explicit` to `false` (default is `true`), and the generated `entrance_rule` will not set the `node_id` of the `forward` node.
+`explicit` controls whether the generated rule pins the peer's `node_id`: with a
+`node_id` the rule targets exactly one remote node, without it liteflow may use
+any connected peer, which is what makes a tunnel fault-tolerant.
 
-Correspondingly, if there is only a single `entrance`, then its `forward` can set `explicit` to `true` (default is `false`), and the generated `forward_rule` will strictly specify the `node_id` of the `entrance` node.
+**Its default follows the topology**, so the common cases need no `explicit` at all:
+
+| Rule | Peers on the other side | Default | Generated rule |
+|---|---|---|---|
+| `entrance` | a single `forward` | `true` | pins that forward's `node_id` |
+| `entrance` | several `forwards` | `false` | no `node_id`, so any forward can serve |
+| `forward` | a single `entrance` | `true` | pins that entrance's `node_id` |
+| `forward` | several `entrances` | `false` | no `node_id`, accepts any entrance |
+
+Set `explicit` explicitly only to override that: `true` on an entrance of a
+multi-forward tunnel pins it to one forward and gives up the failover, while
+`false` on an entrance of a single-forward tunnel leaves the rule unpinned.
