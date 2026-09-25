@@ -1,4 +1,4 @@
-# Copyright (c) 2025, Xnerv Wang <xnervwang@gmail.com>
+# Copyright (c) 2025-2026, Xnerv Wang <xnervwang@gmail.com>
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -31,8 +31,34 @@ import os
 import re
 import random
 import subprocess
+import shutil
 import secrets
-from graphviz import Digraph
+try:
+    from graphviz import Digraph
+except ImportError:
+    Digraph = None
+
+
+def require_graphviz():
+    """Fail with something actionable instead of a bare ImportError.
+
+    Imported lazily so --help still works on a machine without graphviz.
+    """
+    if Digraph is None:
+        print("\u274c Error: the 'graphviz' Python module is missing.\n"
+              "   Install both the module and the dot binary it drives:\n"
+              "     Debian/Ubuntu: sudo apt-get install graphviz python3-graphviz\n"
+              "     macOS:         brew install graphviz && pip install graphviz\n"
+              "     other:         pip install graphviz, plus graphviz from your"
+              " package manager",
+              file=sys.stderr)
+        sys.exit(1)
+    if shutil.which("dot") is None:
+        print("\u274c Error: the 'dot' binary is missing; the graphviz Python"
+              " module only drives it.\n"
+              "   Debian/Ubuntu: sudo apt-get install graphviz",
+              file=sys.stderr)
+        sys.exit(1)
 
 SUPPORTED_IMAGE_FORMATS = {"png", "svg", "pdf", "jpg", "jpeg", "bmp", "gif", "tiff"}
 
@@ -144,8 +170,6 @@ def parse_tunnels(tunnels_data):
             ids["tcp_tunnel_id"] = config["tcp_tunnel_id"]
         if "udp_tunnel_id" in config:
             ids["udp_tunnel_id"] = config["udp_tunnel_id"]
-        if "ssh_tunnel_id" in config:   # 兼容可能存在的 ssh_tunnel_id
-            ids["ssh_tunnel_id"] = config["ssh_tunnel_id"]
         group.append({
             "tunnel_id": ids,
             "entrances": config.get("entrances", []),
@@ -166,17 +190,43 @@ def extract_filename_and_extension(filepath, default_name="liteflow.png"):
 
 # ---------------- classification & helpers ----------------
 
-def make_proxy_regex(port: int):
-    return re.compile(rf":{port}\b")
+def split_endpoint(endpoint):
+    """Split an endpoint string into (host, port).
 
-def classify_inbounds(nodes_data, tunnels_data, proxy_port: int):
+    Handles IPv4 `1.2.3.4:80` and bracketed IPv6 `[::1]:80`. Returns the port
+    as an int, or (None, None) when the endpoint is missing or malformed.
+    """
+    if not endpoint:
+        return None, None
+    text = str(endpoint).strip()
+    try:
+        if text.startswith("["):
+            host, sep, port = text.rpartition("]:")
+            if not sep:
+                return None, None
+            return host[1:], int(port)
+        host, sep, port = text.rpartition(":")
+        if not sep:
+            return None, None
+        return host, int(port)
+    except ValueError:
+        return None, None
+
+def is_ssh_destination(endpoint):
+    """Whether an endpoint targets the ssh port.
+
+    Compares the parsed port instead of matching ":22" in the raw string, which
+    would also fire on IPv6 addresses such as `[fe80::22]:9000`.
+    """
+    return split_endpoint(endpoint)[1] == 22
+
+def classify_inbounds(nodes_data, tunnels_data):
     """
     仅根据入边判断：
       inbound_link:   收到任意 link（实线）
       inbound_tunnel: 收到任意 tunnel（虚线）
       inbound_ssh:    收到任意 ssh（点线）
     """
-    proxy_re = make_proxy_regex(proxy_port)
     name_to_id = {info["name"]: nid for nid, info in nodes_data.items()}
     inbound_link, inbound_tunnel, inbound_ssh = set(), set(), set()
 
@@ -188,18 +238,24 @@ def classify_inbounds(nodes_data, tunnels_data, proxy_port: int):
             if pid is not None:
                 inbound_link.add(pid)
 
-    # tunnels：根据目标端点区分 tunnel 与 ssh
+    # tunnels: destination port :22 counts as ssh, any other tunnel with an id
+    # counts as a generic tunnel.
     for _, tlist in tunnels_data.items():
         for t in tlist:
             for f in t.get("forwards", []):
                 dest = (f.get("destination_endpoint") or "")
-                fid = name_to_id[f["node"]]
-                if proxy_re.search(dest):
-                    inbound_tunnel.add(fid)
-                elif re.search(r":22\b", dest):
+                node_name = f["node"]
+                if node_name not in name_to_id:
+                    print(f"❌ Error: tunnel forward references unknown node "
+                          f"'{node_name}'.", file=sys.stderr)
+                    sys.exit(1)
+                fid = name_to_id[node_name]
+                if is_ssh_destination(dest):
                     inbound_ssh.add(fid)
+                elif t.get("tunnel_id"):
+                    inbound_tunnel.add(fid)
 
-    return inbound_link, inbound_tunnel, inbound_ssh, name_to_id, proxy_re
+    return inbound_link, inbound_tunnel, inbound_ssh, name_to_id
 
 def parse_margin(m):
     if isinstance(m, (tuple, list)):
@@ -245,10 +301,10 @@ def simplify_ssh_label(tid: dict, entrance_ep: str) -> str:
     SSH 标签：只显示入口端点，不显示目标端点。
     形如：
       [ssh: 31021]  0.0.0.0:31020
-    优先取 ssh_tunnel_id，其次 tcp_tunnel_id，再次 udp_tunnel_id，最后用 '?'
+    优先取 tcp_tunnel_id，其次 udp_tunnel_id，最后用 '?'
     """
     ssh_id = None
-    for k in ("ssh_tunnel_id", "tcp_tunnel_id", "udp_tunnel_id"):
+    for k in ("tcp_tunnel_id", "udp_tunnel_id"):
         if k in tid:
             ssh_id = tid[k]
             break
@@ -259,16 +315,17 @@ def simplify_ssh_label(tid: dict, entrance_ep: str) -> str:
 
 # ---------------- render ----------------
 
-def generate_dot(nodes_data, tunnels_data, proxy_port: int,
+def generate_dot(nodes_data, tunnels_data,
                  dot_filename="liteflow.dot", image_filename="liteflow.png"):
     theme = build_theme_random()
 
+    require_graphviz()
     dot = Digraph("Network")
     dot.attr(**theme["graph"])
     dot.attr("edge", **theme["edge_link"])
 
-    inbound_link, inbound_tunnel, inbound_ssh, name_to_id, proxy_re = \
-        classify_inbounds(nodes_data, tunnels_data, proxy_port)
+    inbound_link, inbound_tunnel, inbound_ssh, name_to_id = \
+        classify_inbounds(nodes_data, tunnels_data)
 
     # nodes
     for nid, data in nodes_data.items():
@@ -306,18 +363,30 @@ def generate_dot(nodes_data, tunnels_data, proxy_port: int,
         for t in tlist:
             tunnel_id = t.get("tunnel_id", {})
             for e in t.get("entrances", []):
+                if e["node"] not in name_to_id:
+                    print(f"❌ Error: tunnel entrance references unknown node "
+                          f"'{e['node']}'.", file=sys.stderr)
+                    sys.exit(1)
                 src = str(name_to_id[e["node"]])
                 entrance_ep = e.get("listen_endpoint", "unknown")
                 for f in t.get("forwards", []):
+                    if f["node"] not in name_to_id:
+                        print(f"❌ Error: tunnel forward references unknown node "
+                              f"'{f['node']}'.", file=sys.stderr)
+                        sys.exit(1)
                     dst = str(name_to_id[f["node"]])
                     dest_ep = f.get("destination_endpoint", "unknown")
 
-                    if proxy_re.search(dest_ep):
-                        style = theme["edge_tunnel"]
-                        label = simplify_tunnel_label(tunnel_id, entrance_ep, dest_ep)
-                    elif re.search(r":22\b", dest_ep or ""):
+                    # An edge is a tunnel whenever the tunnel carries an id;
+                    # destination port :22 is drawn as ssh, everything else as a
+                    # generic tunnel. Relying on the destination port alone would
+                    # silently downgrade tunnels on any other port to plain links.
+                    if is_ssh_destination(dest_ep):
                         style = theme["edge_ssh"]
                         label = simplify_ssh_label(tunnel_id, entrance_ep)
+                    elif tunnel_id:
+                        style = theme["edge_tunnel"]
+                        label = simplify_tunnel_label(tunnel_id, entrance_ep, dest_ep)
                     else:
                         style = theme["edge_link"]
                         label = ""
@@ -331,6 +400,9 @@ def generate_dot(nodes_data, tunnels_data, proxy_port: int,
                         dot.edge(src, dst, **attrs)
 
     # output
+    for path in (dot_filename, image_filename):
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
     dot.save(dot_filename)
     img_base, img_ext = extract_filename_and_extension(image_filename)
     if img_ext != "svg":
@@ -353,8 +425,6 @@ if __name__ == "__main__":
     parser.add_argument("-i", "--image_file", type=str,
         default=os.path.join(current_dir, "example-regular", "output", "liteflow.svg"),
         help="Output image file name.")
-    parser.add_argument("--proxy_port", type=int, default=8388,
-        help="Destination port that indicates a tunnel edge.")
     parser.add_argument("--color_schema_seed", type=int, default=None,
         help="Seed for color schema selection (set to reproduce the same colors).")
 
@@ -370,7 +440,10 @@ if __name__ == "__main__":
 
     validate_script = os.path.join(current_dir, "validate-yamls.py")
     validate_args = ["--nodes_yaml_file", args.nodes_yaml_file, "--tunnels_yaml_file", args.tunnels_yaml_file]
-    result = subprocess.run(["python", validate_script] + validate_args, stdout=sys.stdout, stderr=sys.stderr)
+    # sys.executable keeps the validator on the same interpreter as this script;
+    # a bare "python" may be Python 2 or absent entirely.
+    result = subprocess.run([sys.executable, validate_script] + validate_args,
+                            stdout=sys.stdout, stderr=sys.stderr)
     if result.returncode != 0:
         sys.exit(result.returncode)
 
@@ -380,5 +453,5 @@ if __name__ == "__main__":
     nodes_data = parse_nodes(nodes_yaml)
     tunnels_data = parse_tunnels(tunnels_yaml)
 
-    generate_dot(nodes_data, tunnels_data, args.proxy_port, args.dot_file, args.image_file)
+    generate_dot(nodes_data, tunnels_data, args.dot_file, args.image_file)
     print(f"✅ Generated dot file {args.dot_file} and image {args.image_file} successfully.")
