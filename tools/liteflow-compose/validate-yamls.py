@@ -1,4 +1,4 @@
-# Copyright (c) 2025, Xnerv Wang <xnervwang@gmail.com>
+# Copyright (c) 2025-2026, Xnerv Wang <xnervwang@gmail.com>
 # All rights reserved.
 # 
 # Redistribution and use in source and binary forms, with or without
@@ -40,11 +40,18 @@ def load_json_schema(file_path):
 
 # Load YAML file
 def load_yaml(file_path):
-    """Load a YAML file."""
+    """Load a YAML file and return its top-level mapping."""
     try:
         with open(file_path, "r") as yaml_file:
-            return yaml.safe_load(yaml_file)
-        print(f"✅ [{yaml_filename}] YAML basic schema validation successful!")
+            data = yaml.safe_load(yaml_file)
+        if data is None:
+            print(f"❌ Error: '{file_path}' is empty.", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(data, dict):
+            print(f"❌ Error: '{file_path}' must contain a mapping at the top level.",
+                  file=sys.stderr)
+            sys.exit(1)
+        return data
     except FileNotFoundError:
         print(f"❌ Error: The file '{file_path}' was not found.", file=sys.stderr)
     except PermissionError:
@@ -111,19 +118,27 @@ def validate_nodes_yaml(nodes_data):
         for peer in connect_peers:
             if peer not in nodes_data:
                 return f"connect_peers references non-existent node '{peer}' in {section_name}"
+            # A peer is dialed at <domain>:<its listen port>, so it must listen.
+            if not nodes_data[peer].get("service", {}).get("listen_endpoint"):
+                return (f"connect_peers in {section_name} references '{peer}', "
+                        f"which has no listen_endpoint and cannot be connected to")
 
         # Check transport.password consistency
         password = section_data.get("transport", {}).get("password")
         if password:
             transport_passwords[section_name] = password
 
-    # Ensure all connected nodes have the same transport.password
+    # Directly connected nodes must both define a password and it must match,
+    # because the handshake token is derived from it on each side.
     for section_name, section_data in nodes_data.items():
         connect_peers = section_data.get("service", {}).get("connect_peers", [])
         for peer in connect_peers:
-            if peer in transport_passwords and section_name in transport_passwords:
-                if transport_passwords[peer] != transport_passwords[section_name]:
-                    return f"Mismatched transport.password between {section_name} and {peer}"
+            if section_name not in transport_passwords:
+                return f"Missing or empty transport.password in {section_name}"
+            if peer not in transport_passwords:
+                return f"Missing or empty transport.password in {peer}"
+            if transport_passwords[peer] != transport_passwords[section_name]:
+                return f"Mismatched transport.password between {section_name} and {peer}"
 
     return None
 
@@ -155,7 +170,6 @@ def validate_explicit_false_peers_support_tunnel_ids(tunnels_data, nodes_data):
     Then checks each entrance with explicit=False against its peers' support.
     """
     peer_map = build_bidirectional_peer_map(nodes_data)
-    print(peer_map)
 
     # Build a map of node -> tunnel_ids it participates in
     node_tunnel_ids = defaultdict(lambda: {"tcp": set(), "udp": set()})
@@ -174,14 +188,17 @@ def validate_explicit_false_peers_support_tunnel_ids(tunnels_data, nodes_data):
         tid = section.get("tcp_tunnel_id")
         uid = section.get("udp_tunnel_id")
 
+        # An entrance is only pinned to a single peer when there is exactly one
+        # forward; with several forwards it stays unpinned so any of them can
+        # serve, which is the case that needs the tunnel_id support check.
+        entrance_explicit_default = len(section.get("forwards", [])) <= 1
+
         for entrance in section.get("entrances", []):
             node_name = entrance["node"]
-            print(entrance)
-            explicit = entrance.get("explicit", True)
+            explicit = entrance.get("explicit", entrance_explicit_default)
             if explicit is True:
                 continue  # only validate when explicit is false
 
-            print(f"{node_name} is explicit")
             peers = peer_map.get(node_name, set())
             for peer in peers:
                 if peer not in node_tunnel_ids:
@@ -233,14 +250,24 @@ def validate_tunnels_yaml(tunnels_data, nodes_data, clients_data):
         all_clients_keys = set(clients_data.keys())
 
     for section_name, section_data in tunnels_data.items():
-        # Validate tunnel ID uniqueness
+        # Validate tunnel ID uniqueness. tcp and udp ids share one namespace:
+        # a connection request carries a bare tunnel_id with no protocol tag, so
+        # liteflow matches the first rule with that id and reads the protocol
+        # from it. Reusing a number therefore makes one of the tunnels
+        # unreachable.
         tcp_id = section_data.get("tcp_tunnel_id")
         udp_id = section_data.get("udp_tunnel_id")
-        if tcp_id in tunnel_ids:
+        if tcp_id is None and udp_id is None:
+            return (f"Tunnel {section_name} defines neither tcp_tunnel_id nor "
+                    f"udp_tunnel_id, so it would produce no rules")
+        if tcp_id is not None and tcp_id == udp_id:
+            return (f"tcp_tunnel_id equals udp_tunnel_id ({tcp_id}) in "
+                    f"{section_name}")
+        if tcp_id is not None and tcp_id in tunnel_ids:
             return f"Duplicate tcp_tunnel_id: {tcp_id}"
-        if udp_id in tunnel_ids:
+        if udp_id is not None and udp_id in tunnel_ids:
             return f"Duplicate udp_tunnel_id: {udp_id}"
-        tunnel_ids.update(filter(None, [tcp_id, udp_id]))
+        tunnel_ids.update(tid for tid in (tcp_id, udp_id) if tid is not None)
 
         # Validate entrance and forward uniqueness and existence
         entrance_nodes = set()
@@ -276,12 +303,10 @@ def validate_tunnels_yaml(tunnels_data, nodes_data, clients_data):
                 if forward_node_name not in entrance_peers and entrance_node_name not in forward_peers:
                     return f"No connectivity between entrance node {entrance_node_name} and forward node {forward_node_name} in {section_name}"
         
-        # Validate clients
+        # Validate clients. A tunnel without a "clients" key means "any", which
+        # is what the firewall generator assumes, so its absence is not an error.
         if clients_data is not None:
             clients = section_data.get("clients", None)
-            # If clients.yaml is provided, every tunnel section should have "clients" key.
-            if clients is None:
-                return f"Node {node_name} in forward of {section_name} not found in nodes.yaml"
             if isinstance(clients, list):
                 for client in clients:
                     if client not in all_clients_keys:
@@ -313,8 +338,9 @@ def validate_clients_yaml(clients_data):
             return f"Duplicate section name found: {section_name}"
         seen_section_names.add(section_name)
 
-        # Check if values are unique
-        if len(ip_list) != len(set(ip_list)):
+        # Check if values are unique. A section may also be the bare string
+        # "any", which has no list of entries to compare.
+        if isinstance(ip_list, list) and len(ip_list) != len(set(ip_list)):
             return f"Duplicate values found in {section_name}"
 
     return None
@@ -339,11 +365,11 @@ def main():
 
     args = parser.parse_args()
 
-    # Load JSON Schemas
-    nodes_schema = load_json_schema("./schema-nodes.json")
-    tunnels_schema = load_json_schema("./schema-tunnels.json")
+    # Load JSON Schemas next to this script, so any working directory works.
+    nodes_schema = load_json_schema(os.path.join(current_dir, "schema-nodes.json"))
+    tunnels_schema = load_json_schema(os.path.join(current_dir, "schema-tunnels.json"))
     if args.clients_yaml_file is not None:
-        clients_schema = load_json_schema("./schema-clients.json")
+        clients_schema = load_json_schema(os.path.join(current_dir, "schema-clients.json"))
     else:
         clients_schema = None
 
@@ -379,6 +405,14 @@ def main():
     if args.clients_yaml_file is not None:
         if not validate_basic_schema_of_yaml(clients_data, clients_schema, args.clients_yaml_file):
             failed = True
+
+    # The logic checks below index into the data assuming the schemas already
+    # guaranteed its shape, so stop here when the schema pass failed. Running
+    # them on unvalidated data raises tracebacks instead of reporting errors.
+    if failed:
+        print("❌ Failed to validate one or multiple YAML files. "
+              "Please check the error message.")
+        sys.exit(1)
 
     # Additional validation
     errmsg = validate_nodes_yaml(nodes_data)
